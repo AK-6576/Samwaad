@@ -7,6 +7,7 @@
 //
 
 import UIKit
+import AuthenticationServices
 import GoogleSignIn
 import FirebaseAuth
 
@@ -99,9 +100,24 @@ class WelcomeViewController: UIViewController, UITextFieldDelegate {
 
     // MARK: - Actions
     @IBAction func appleSignInTapped(_ sender: UIButton) {
-        let alert = UIAlertController(title: "Not Available", message: "Apple Sign-In is currently under development. Please use Google Sign-In or Email.", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
+        appleSignInButton.isEnabled = false
+
+        FirebaseManager.shared.signInWithApple(presenting: self) { [weak self] result in
+            DispatchQueue.main.async {
+                self?.appleSignInButton.isEnabled = true
+
+                switch result {
+                case .success(let (user, isNewUser)):
+                    self?.restoreUserAndNavigate(user: user, isNewUser: isNewUser)
+
+                case .failure(let error):
+                    if let authError = error as? ASAuthorizationError, authError.code == .canceled {
+                        return
+                    }
+                    self?.showAlert(title: "Sign In Failed", message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     @IBAction func googleSignInTapped(_ sender: UIButton) {

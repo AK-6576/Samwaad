@@ -7,6 +7,8 @@
 //
 
 import Foundation
+import UIKit
+import AuthenticationServices
 import FirebaseCore
 import FirebaseDatabase
 import FirebaseAuth
@@ -19,6 +21,7 @@ class FirebaseManager {
     private let baseURL = "https://ansd-f90fc-default-rtdb.asia-southeast1.firebasedatabase.app"
     private var ref: DatabaseReference?
     private let databaseRef = Database.database(url: "https://ansd-f90fc-default-rtdb.asia-southeast1.firebasedatabase.app").reference()
+    private var appleSignInCoordinator: AppleSignInCoordinator?
     
     private init() {}
     
@@ -636,42 +639,136 @@ class FirebaseManager {
                 // 5. If new user, save initial profile to RTDB
                 let isNewUser = authResult?.additionalUserInfo?.isNewUser ?? false
                 if isNewUser {
-                    let firstName = user.profile?.givenName ?? ""
-                    let lastName = user.profile?.familyName ?? ""
-                    let fullName = "\(firstName) \(lastName)".trimmingCharacters(in: .whitespaces)
-                    let email = firebaseUser.email ?? ""
-                    
-                    let userProfile: [String: Any] = [
-                        "firstName": CryptoHelper.encrypt(firstName) ?? "",
-                        "lastName": CryptoHelper.encrypt(lastName) ?? "",
-                        "email": CryptoHelper.encrypt(email) ?? "",
-                        "phoneNumber": CryptoHelper.encrypt(firebaseUser.phoneNumber ?? "") ?? "",
-                        "createdAt": ServerValue.timestamp()
-                    ]
-                    
-                    let safeUID = self.sanitizeKey(firebaseUser.uid)
-                    let safeEmail = CryptoHelper.hashIdentifier(email.lowercased())
-                    let safeFullName = CryptoHelper.hashIdentifier(fullName.lowercased())
-                    let safePhone = CryptoHelper.hashIdentifier(firebaseUser.phoneNumber ?? "")
-                    
-                    // 1. Save standard profile
-                    self.databaseRef.child("users").child(safeUID).child("profile").setValue(userProfile)
-                    
-                    // 2. Update all lookup indices
-                    if !email.isEmpty {
-                        self.databaseRef.child("users_by_email").child(safeEmail).setValue(CryptoHelper.encrypt(firebaseUser.uid) ?? "")
-                    }
-                    if !fullName.isEmpty {
-                        self.databaseRef.child("users_by_fullname").child(safeFullName).setValue(CryptoHelper.encrypt(firebaseUser.uid) ?? "")
-                    }
-                    if !(firebaseUser.phoneNumber ?? "").isEmpty {
-                        self.databaseRef.child("users_by_phone").child(safePhone).setValue(CryptoHelper.encrypt(firebaseUser.uid) ?? "")
-                    }
+                    self.saveInitialSocialProfile(
+                        user: firebaseUser,
+                        firstName: user.profile?.givenName ?? "",
+                        lastName: user.profile?.familyName ?? "",
+                        email: firebaseUser.email ?? ""
+                    )
                 }
                 
                 completion(.success((firebaseUser, isNewUser)))
             }
         }
+    }
+
+    // MARK: - Sign in with Apple
+
+    func signInWithApple(presenting: UIViewController, completion: @escaping (Result<(User, Bool), Error>) -> Void) {
+        guard let nonce = Self.randomNonceString() else {
+            completion(.failure(NSError(domain: "Auth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unable to generate secure sign-in nonce."])))
+            return
+        }
+
+        let appleIDProvider = ASAuthorizationAppleIDProvider()
+        let request = appleIDProvider.createRequest()
+        request.requestedScopes = [.fullName, .email]
+        request.nonce = Self.sha256(nonce)
+
+        let coordinator = AppleSignInCoordinator(
+            presentingViewController: presenting,
+            rawNonce: nonce
+        ) { [weak self] result in
+            self?.appleSignInCoordinator = nil
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let appleAuth):
+                Auth.auth().signIn(with: appleAuth.credential) { authResult, error in
+                    if let error = error {
+                        completion(.failure(error))
+                        return
+                    }
+
+                    guard let firebaseUser = authResult?.user else {
+                        completion(.failure(NSError(domain: "Auth", code: 0, userInfo: [NSLocalizedDescriptionKey: "Firebase Sign-In failed"])))
+                        return
+                    }
+
+                    let isNewUser = authResult?.additionalUserInfo?.isNewUser ?? false
+                    let nameComponents = firebaseUser.displayName?.components(separatedBy: " ") ?? []
+                    let firstName = appleAuth.fullName?.givenName ?? nameComponents.first ?? ""
+                    let lastName = appleAuth.fullName?.familyName ?? (nameComponents.count > 1 ? nameComponents.dropFirst().joined(separator: " ") : "")
+                    let email = appleAuth.email ?? firebaseUser.email ?? ""
+
+                    if !firstName.isEmpty {
+                        ProfileManager.shared.firstName = firstName
+                    }
+                    if !lastName.isEmpty {
+                        ProfileManager.shared.lastName = lastName
+                    }
+
+                    if isNewUser {
+                        self?.saveInitialSocialProfile(
+                            user: firebaseUser,
+                            firstName: firstName,
+                            lastName: lastName,
+                            email: email
+                        )
+                    }
+
+                    completion(.success((firebaseUser, isNewUser)))
+                }
+            }
+        }
+
+        self.appleSignInCoordinator = coordinator
+        let authorizationController = ASAuthorizationController(authorizationRequests: [request])
+        authorizationController.delegate = coordinator
+        authorizationController.presentationContextProvider = coordinator
+        authorizationController.performRequests()
+    }
+
+    private func saveInitialSocialProfile(user firebaseUser: User, firstName: String, lastName: String, email: String) {
+        let fullName = "\(firstName) \(lastName)".trimmingCharacters(in: .whitespaces)
+        let phoneNumber = firebaseUser.phoneNumber ?? ""
+
+        let userProfile: [String: Any] = [
+            "firstName": CryptoHelper.encrypt(firstName) ?? "",
+            "lastName": CryptoHelper.encrypt(lastName) ?? "",
+            "email": CryptoHelper.encrypt(email) ?? "",
+            "phoneNumber": CryptoHelper.encrypt(phoneNumber) ?? "",
+            "createdAt": ServerValue.timestamp()
+        ]
+
+        let safeUID = sanitizeKey(firebaseUser.uid)
+        let safeEmail = CryptoHelper.hashIdentifier(email.lowercased())
+        let safeFullName = CryptoHelper.hashIdentifier(fullName.lowercased())
+        let safePhone = CryptoHelper.hashIdentifier(phoneNumber)
+
+        // 1. Save standard profile
+        databaseRef.child("users").child(safeUID).child("profile").setValue(userProfile)
+
+        // 2. Update all lookup indices
+        if !email.isEmpty {
+            databaseRef.child("users_by_email").child(safeEmail).setValue(CryptoHelper.encrypt(firebaseUser.uid) ?? "")
+        }
+        if !fullName.isEmpty {
+            databaseRef.child("users_by_fullname").child(safeFullName).setValue(CryptoHelper.encrypt(firebaseUser.uid) ?? "")
+        }
+        if !phoneNumber.isEmpty {
+            databaseRef.child("users_by_phone").child(safePhone).setValue(CryptoHelper.encrypt(firebaseUser.uid) ?? "")
+        }
+    }
+
+    private static func randomNonceString(length: Int = 32) -> String? {
+        precondition(length > 0)
+        var randomBytes = [UInt8](repeating: 0, count: length)
+        let errorCode = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
+        guard errorCode == errSecSuccess else {
+            return nil
+        }
+
+        let charset: [Character] = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
+        return String(randomBytes.map { byte in
+            charset[Int(byte) % charset.count]
+        })
+    }
+
+    private static func sha256(_ input: String) -> String {
+        let inputData = Data(input.utf8)
+        let hashedData = SHA256.hash(data: inputData)
+        return hashedData.compactMap { String(format: "%02x", $0) }.joined()
     }
     
     func createAccount(details: [String: String], completion: @escaping (Result<User, Error>) -> Void) {
@@ -1003,6 +1100,61 @@ struct CryptoHelper {
         let data = Data(identifier.utf8)
         let hash = SHA256.hash(data: data)
         return hash.compactMap { String(format: "%02x", $0) }.joined()
+    }
+}
+
+fileprivate struct AppleAuthPayload {
+    let credential: OAuthCredential
+    let fullName: PersonNameComponents?
+    let email: String?
+}
+
+fileprivate final class AppleSignInCoordinator: NSObject, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+    private weak var presentingViewController: UIViewController?
+    private let rawNonce: String
+    private let completion: (Result<AppleAuthPayload, Error>) -> Void
+
+    init(presentingViewController: UIViewController,
+         rawNonce: String,
+         completion: @escaping (Result<AppleAuthPayload, Error>) -> Void) {
+        self.presentingViewController = presentingViewController
+        self.rawNonce = rawNonce
+        self.completion = completion
+    }
+
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        if let window = presentingViewController?.view.window {
+            return window
+        }
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first
+        return scene?.windows.first(where: { $0.isKeyWindow }) ?? ASPresentationAnchor()
+    }
+
+    func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
+        guard let appleIDCredential = authorization.credential as? ASAuthorizationAppleIDCredential,
+              let appleIDToken = appleIDCredential.identityToken,
+              let idTokenString = String(data: appleIDToken, encoding: .utf8) else {
+            completion(.failure(NSError(domain: "Auth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unable to fetch Apple identity token."])))
+            return
+        }
+
+        let credential = OAuthProvider.appleCredential(
+            withIDToken: idTokenString,
+            rawNonce: rawNonce,
+            fullName: appleIDCredential.fullName
+        )
+
+        completion(.success(AppleAuthPayload(
+            credential: credential,
+            fullName: appleIDCredential.fullName,
+            email: appleIDCredential.email
+        )))
+    }
+
+    func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
+        completion(.failure(error))
     }
 }
 
